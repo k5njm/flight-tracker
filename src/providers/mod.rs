@@ -1,4 +1,5 @@
 pub mod adsb;
+pub mod faa;
 pub mod inflight;
 pub mod metadata;
 pub mod opensky;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 pub struct FlightAggregator {
     adsb: adsb::AdsbClient,
+    faa: faa::FaaClient,
     opensky: opensky::OpenSkyClient,
     metadata: metadata::MetadataClient,
     schedule: schedule::ScheduleClient,
@@ -33,6 +35,7 @@ impl FlightAggregator {
 
         Self {
             adsb: adsb::AdsbClient::new(http.clone(), cfg),
+            faa: faa::FaaClient::new(http.clone()),
             opensky: opensky::OpenSkyClient::new(
                 http.clone(),
                 cfg.opensky_client_id.clone(),
@@ -365,6 +368,7 @@ impl FlightAggregator {
                         telemetry: Some(tm.telemetry),
                         distance_to_dest_nm: dist,
                         eta_minutes: eta_min,
+                        progress_pct: None,
                     });
                 } else {
                     live_adsb = Some(tm);
@@ -491,6 +495,7 @@ impl FlightAggregator {
                             telemetry: None,
                             distance_to_dest_nm: None,
                             eta_minutes: None,
+                            progress_pct: None,
                         });
                     }
                 }
@@ -516,6 +521,31 @@ impl FlightAggregator {
                         snap.arrival.airport = route.destination;
                     }
                     snap.active_sources.push("adsbdb".to_string());
+                }
+            }
+
+            // Free live FAA NAS delay/ground-stop status for departure, arrival, and inbound origin
+            let mut faa_codes: Vec<String> = Vec::new();
+            for code in [
+                snap.departure.airport.as_ref().map(|a| a.iata.clone()),
+                snap.arrival.airport.as_ref().map(|a| a.iata.clone()),
+                snap.inbound
+                    .as_ref()
+                    .and_then(|i| i.origin.as_ref())
+                    .map(|a| a.iata.clone()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !code.is_empty() && !faa_codes.contains(&code) {
+                    faa_codes.push(code);
+                }
+            }
+            if !faa_codes.is_empty() {
+                if let Some(alerts) = self.faa.alerts_for(&faa_codes).await {
+                    snap.faa_alerts = alerts;
+                    snap.faa_checked = true;
+                    snap.active_sources.push("FAA-NAS".to_string());
                 }
             }
         }
@@ -743,6 +773,27 @@ fn compute_derived_metrics(snap: &mut FlightSnapshot) {
                         } else {
                             format!("{m}m")
                         });
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute inbound progress % when inbound origin, destination, and live telemetry are available
+    if let Some(inb) = snap.inbound.as_mut() {
+        if let (Some(orig), Some(dest), Some(tel)) =
+            (inb.origin.as_ref(), inb.destination.as_ref(), inb.telemetry.as_ref())
+        {
+            if let (Some(lat), Some(lon)) = (tel.lat, tel.lon) {
+                let total = haversine_nm(orig.lat, orig.lon, dest.lat, dest.lon);
+                let rem = haversine_nm(lat, lon, dest.lat, dest.lon);
+                inb.distance_to_dest_nm = Some(rem);
+                if total > 5.0 {
+                    inb.progress_pct = Some(((total - rem) / total * 100.0).clamp(0.0, 100.0));
+                }
+                if let Some(gs) = tel.ground_speed_kts {
+                    if gs > 60.0 {
+                        inb.eta_minutes = Some(((rem / gs) * 60.0).round() as i64);
                     }
                 }
             }

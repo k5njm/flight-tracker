@@ -133,6 +133,7 @@ pub fn build_demo_snapshot(scenario: DemoScenario, tick: u64) -> FlightSnapshot 
                     telemetry: None,
                     distance_to_dest_nm: None,
                     eta_minutes: None,
+                    progress_pct: None,
                 }),
                 recent_legs: vec![
                     LegSummary {
@@ -177,6 +178,8 @@ pub fn build_demo_snapshot(scenario: DemoScenario, tick: u64) -> FlightSnapshot 
                     "OpenSky".into(),
                 ],
                 source_statuses: Vec::new(),
+                faa_alerts: Vec::new(),
+                faa_checked: true,
                 warnings: Vec::new(),
                 opensky_credits_remaining: Some(3970),
                 last_updated: now,
@@ -255,6 +258,7 @@ pub fn build_demo_snapshot(scenario: DemoScenario, tick: u64) -> FlightSnapshot 
                     telemetry: Some(inb_tel),
                     distance_to_dest_nm: Some(rem),
                     eta_minutes: Some(eta_min),
+                    progress_pct: Some(72.0),
                 }),
                 recent_legs: vec![
                     LegSummary {
@@ -288,6 +292,8 @@ pub fn build_demo_snapshot(scenario: DemoScenario, tick: u64) -> FlightSnapshot 
                     "OpenSky".into(),
                 ],
                 source_statuses: Vec::new(),
+                faa_alerts: Vec::new(),
+                faa_checked: true,
                 warnings: Vec::new(),
                 opensky_credits_remaining: Some(3970),
                 last_updated: now,

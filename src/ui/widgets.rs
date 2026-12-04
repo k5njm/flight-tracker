@@ -1,6 +1,7 @@
 use crate::airports::compass_cardinal;
 use crate::config::{AppConfig, HistoryEntry};
 use crate::models::{FlightPhase, FlightSnapshot};
+use crate::providers::faa::FaaAlertSeverity;
 use crate::sources::{SourceHealth, SourceKind, SourceSelection, SourceStatus};
 use chrono::Local;
 use ratatui::{
@@ -207,8 +208,14 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
         .split(cols[1]);
 
     let tel = snap.telemetry.as_ref();
+    let inbound_pct = snap.inbound.as_ref().and_then(|i| i.progress_pct);
     let pct = tel
         .and_then(|t| t.percent_complete)
+        .or(if snap.phase == FlightPhase::InboundEnRoute {
+            inbound_pct
+        } else {
+            None
+        })
         .unwrap_or(0.0)
         .clamp(0.0, 100.0);
 
@@ -242,21 +249,25 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
     let gauge_label = if tel.is_some() {
         format!("✈  {:.0}%", pct)
     } else if snap.phase == FlightPhase::InboundEnRoute {
-        "◎ INBOUND AIRCRAFT EN ROUTE".to_string()
+        if let (Some(inb), Some(ipct)) = (&snap.inbound, inbound_pct) {
+            format!("◎ INBOUND {} · {:.0}%", inb.callsign, ipct)
+        } else {
+            "◎ INBOUND AIRCRAFT EN ROUTE".to_string()
+        }
     } else {
         snap.phase.label().to_string()
     };
 
+    let gauge_fg = if snap.inflight_wifi.is_some() {
+        EMERALD
+    } else if snap.phase == FlightPhase::InboundEnRoute {
+        AMBER
+    } else {
+        SKY
+    };
+
     let gauge = Gauge::default()
-        .gauge_style(
-            Style::default()
-                .fg(if snap.inflight_wifi.is_some() {
-                    EMERALD
-                } else {
-                    SKY
-                })
-                .bg(Color::Rgb(30, 41, 59)),
-        )
+        .gauge_style(Style::default().fg(gauge_fg).bg(Color::Rgb(30, 41, 59)))
         .ratio(pct / 100.0)
         .label(Span::styled(
             gauge_label,
@@ -264,16 +275,42 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
         ));
     frame.render_widget(gauge, center_rows[1]);
 
-    let eta_note = tel
-        .and_then(|t| t.eta_local_str.as_deref())
-        .map(|e| format!("ETA {e}"))
-        .unwrap_or_else(|| snap.status_text.clone());
+    // Line 3: Live FAA NAS Delay / Ground Stop status (or ETA if in-flight with no FAA alerts)
+    let bottom_line = if !snap.faa_alerts.is_empty() {
+        let a = &snap.faa_alerts[0];
+        let col = match a.severity {
+            FaaAlertSeverity::GroundStop | FaaAlertSeverity::Closure => CORAL,
+            FaaAlertSeverity::Delay => AMBER,
+        };
+        Line::from(Span::styled(
+            format!("⚠ FAA NAS {}: {}", a.airport_iata, a.summary),
+            Style::default().fg(col).add_modifier(Modifier::BOLD),
+        ))
+    } else if snap.faa_checked {
+        let dep_c = snap.departure.display_code();
+        let arr_c = snap.arrival.display_code();
+        let eta_prefix = tel
+            .and_then(|t| t.eta_local_str.as_deref())
+            .map(|e| format!("ETA {e}  ·  "))
+            .unwrap_or_default();
+        Line::from(vec![
+            Span::styled(eta_prefix, Style::default().fg(TEXT)),
+            Span::styled("FAA NAS: ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{dep_c} ✓ Normal · {arr_c} ✓ Normal"),
+                Style::default().fg(EMERALD),
+            ),
+        ])
+    } else {
+        let fallback = tel
+            .and_then(|t| t.eta_local_str.as_deref())
+            .map(|e| format!("ETA {e}"))
+            .unwrap_or_default();
+        Line::from(Span::styled(fallback, Style::default().fg(MUTED)))
+    };
+
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            eta_note,
-            Style::default().fg(MUTED),
-        )))
-        .alignment(Alignment::Center),
+        Paragraph::new(bottom_line).alignment(Alignment::Center),
         center_rows[2],
     );
 
@@ -492,10 +529,15 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, snap: &FlightSnapshot, fo
 
     // Altitude profile sparkline
     if !snap.altitude_history.is_empty() {
+        let latest = snap.altitude_history.last().copied().unwrap_or(0);
+        let pts = snap.altitude_history.len();
         let spark = Sparkline::default()
             .block(
                 Block::default()
-                    .title(Span::styled(" Altitude Profile ", Style::default().fg(MUTED)))
+                    .title(Span::styled(
+                        format!(" Altitude Profile ({latest} ft · {pts} pts) "),
+                        Style::default().fg(MUTED),
+                    ))
                     .borders(Borders::TOP)
                     .border_style(Style::default().fg(Color::Rgb(51, 65, 85))),
             )

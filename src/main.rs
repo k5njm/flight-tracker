@@ -175,14 +175,24 @@ fn print_once_summary(snap: &FlightSnapshot) {
             .map(|a| a.iata.as_str())
             .unwrap_or("???");
         println!(
-            "Inbound: {} ({} -> {}) dist={:?}nm eta={:?}m live={}",
+            "Inbound: {} ({} -> {}) dist={:?}nm eta={:?}m pct={:?}% live={}",
             inb.callsign,
             orig,
             dest,
             inb.distance_to_dest_nm.map(|d| d.round()),
             inb.eta_minutes,
+            inb.progress_pct.map(|p| p.round()),
             inb.telemetry.is_some()
         );
+    }
+    if snap.faa_checked {
+        if snap.faa_alerts.is_empty() {
+            println!("FAA NAS: Normal (no ground stops or delays)");
+        } else {
+            for a in &snap.faa_alerts {
+                println!("FAA NAS Alert [{}]: {}", a.airport_iata, a.summary);
+            }
+        }
     }
     if !snap.recent_legs.is_empty() {
         println!("Recent Legs ({}):", snap.recent_legs.len());

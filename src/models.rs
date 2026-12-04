@@ -1,3 +1,4 @@
+use crate::providers::faa::FaaAirportAlert;
 use crate::sources::SourceStatus;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -177,6 +178,7 @@ pub struct InboundState {
     pub telemetry: Option<Telemetry>,
     pub distance_to_dest_nm: Option<f64>,
     pub eta_minutes: Option<i64>,
+    pub progress_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +208,8 @@ pub struct FlightSnapshot {
     pub inflight_wifi: Option<InflightWifiState>,
     pub active_sources: Vec<String>,
     pub source_statuses: Vec<SourceStatus>,
+    pub faa_alerts: Vec<FaaAirportAlert>,
+    pub faa_checked: bool,
     pub warnings: Vec<String>,
     pub opensky_credits_remaining: Option<i32>,
     pub last_updated: DateTime<Utc>,
@@ -232,6 +236,8 @@ impl FlightSnapshot {
             inflight_wifi: None,
             active_sources: Vec::new(),
             source_statuses: Vec::new(),
+            faa_alerts: Vec::new(),
+            faa_checked: false,
             warnings: Vec::new(),
             opensky_credits_remaining: None,
             last_updated: Utc::now(),

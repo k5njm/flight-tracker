@@ -3,6 +3,10 @@ use crate::models::{AircraftInfo, EndpointInfo};
 use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::Client;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -121,6 +125,7 @@ pub struct ScheduleClient {
     http: Client,
     api_key: Option<String>,
     host_mode: String,
+    cache: Arc<Mutex<HashMap<String, (Instant, Option<ScheduleResult>)>>>,
 }
 
 impl ScheduleClient {
@@ -129,6 +134,7 @@ impl ScheduleClient {
             http,
             api_key,
             host_mode: host_mode.unwrap_or_else(|| "rapidapi".to_string()),
+            cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -137,6 +143,7 @@ impl ScheduleClient {
     }
 
     /// Query AeroDataBox for flight number + date (gives gates, terminals, schedule, and assigned tail).
+    /// Cached for 5 minutes so low-quota free tiers (400 units/mo) aren't burned by 15s ADS-B refreshes.
     pub async fn fetch_flight(&self, flight_number: &str, date: NaiveDate) -> Option<ScheduleResult> {
         let key = self.api_key.as_deref()?;
         let num = flight_number.trim().to_ascii_uppercase();
@@ -144,6 +151,16 @@ impl ScheduleClient {
             return None;
         }
         let date_str = date.format("%Y-%m-%d").to_string();
+        let cache_key = format!("{num}:{date_str}");
+
+        {
+            let guard = self.cache.lock().await;
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < Duration::from_secs(300) {
+                    return cached.clone();
+                }
+            }
+        }
 
         let req = if self.host_mode.eq_ignore_ascii_case("apimarket") {
             let url = format!(
@@ -160,33 +177,39 @@ impl ScheduleClient {
                 .header("X-RapidAPI-Host", "aerodatabox.p.rapidapi.com")
         };
 
-        let resp = req.send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-
-        let flights: Vec<AeroFlight> = resp.json().await.ok()?;
-        let f = flights.into_iter().next()?;
-
-        let aircraft = match f.aircraft {
-            Some(a) => AircraftInfo {
-                registration: a.reg.map(|s| s.trim().to_ascii_uppercase()),
-                hex: a.mode_s.map(|s| s.trim().to_ascii_lowercase()),
-                icao_type: None,
-                model: a.model,
-                manufacturer: None,
-                operator: None,
-            },
-            None => AircraftInfo::default(),
+        let result = match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                resp.json::<Vec<AeroFlight>>()
+                    .await
+                    .ok()
+                    .and_then(|flights| flights.into_iter().next())
+                    .map(|f| {
+                        let aircraft = match f.aircraft {
+                            Some(a) => AircraftInfo {
+                                registration: a.reg.map(|s| s.trim().to_ascii_uppercase()),
+                                hex: a.mode_s.map(|s| s.trim().to_ascii_lowercase()),
+                                icao_type: None,
+                                model: a.model,
+                                manufacturer: None,
+                                operator: None,
+                            },
+                            None => AircraftInfo::default(),
+                        };
+                        ScheduleResult {
+                            status: f.status,
+                            callsign: f.call_sign.map(|s| s.trim().to_ascii_uppercase()),
+                            airline_name: f.airline.and_then(|a| a.name),
+                            departure: convert_movement(f.departure),
+                            arrival: convert_movement(f.arrival),
+                            aircraft,
+                        }
+                    })
+            }
+            _ => None,
         };
 
-        Some(ScheduleResult {
-            status: f.status,
-            callsign: f.call_sign.map(|s| s.trim().to_ascii_uppercase()),
-            airline_name: f.airline.and_then(|a| a.name),
-            departure: convert_movement(f.departure),
-            arrival: convert_movement(f.arrival),
-            aircraft,
-        })
+        let mut guard = self.cache.lock().await;
+        guard.insert(cache_key, (Instant::now(), result.clone()));
+        result
     }
 }

@@ -81,11 +81,18 @@ struct DiskCacheEntry {
 
 fn parse_utc(s: Option<&str>) -> Option<DateTime<Utc>> {
     let raw = s?.trim();
-    // AeroDataBox formats UTC as "2026-12-04 22:15Z"
-    let normalized = raw.replace(' ', "T");
-    DateTime::parse_from_rfc3339(&normalized)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // AeroDataBox commonly formats UTC as "2026-12-04 22:15Z" (no seconds)
+    let stripped = raw.trim_end_matches('Z').replace('T', " ");
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(&stripped, "%Y-%m-%d %H:%M") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(&stripped, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    None
 }
 
 fn format_local_hm(s: Option<&str>) -> Option<String> {

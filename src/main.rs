@@ -74,6 +74,14 @@ struct Cli {
     /// Non-interactive one-shot summary check (for scripting or quick verification)
     #[arg(long)]
     once: bool,
+
+    /// Non-interactive one-shot JSON output (for Omarchy bar widget / scripts)
+    #[arg(long)]
+    json: bool,
+
+    /// Persist this CLI query into shared flight history (used with --json / --once)
+    #[arg(long)]
+    save: bool,
 }
 
 enum AppEvent {
@@ -99,18 +107,53 @@ async fn main() -> Result<()> {
         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         .unwrap_or(today);
 
-    if cli.once {
+    if cli.once || cli.json {
+        let mut history = AppConfig::load_history();
         let snap = if cli.demo {
             build_demo_snapshot(DemoScenario::InflightSouthwestWifi, 0)
         } else {
-            let input = cli.flight.as_deref().unwrap_or("WN53");
-            let mut q = airlines::parse_flight_query(input, target_date, cli.reg.clone());
-            q.origin_override = cli.from.clone();
-            q.destination_override = cli.to.clone();
-            q.inbound_flight_override = cli.inbound.clone();
-            aggregator.fetch(&q, &source_sel, &[], &[]).await
+            let q = if let Some(ref flt) = cli.flight {
+                let mut q = airlines::parse_flight_query(flt, target_date, cli.reg.clone());
+                q.origin_override = cli.from.clone();
+                q.destination_override = cli.to.clone();
+                q.inbound_flight_override = cli.inbound.clone();
+                q
+            } else if let Some(ref reg) = cli.reg {
+                let mut q = airlines::parse_flight_query(reg, target_date, Some(reg.clone()));
+                q.origin_override = cli.from.clone();
+                q.destination_override = cli.to.clone();
+                q.inbound_flight_override = cli.inbound.clone();
+                q
+            } else if let Some(h) = history.first() {
+                let d = NaiveDate::parse_from_str(&h.date, "%Y-%m-%d").unwrap_or(target_date);
+                let mut q = airlines::parse_flight_query(&h.query, d, h.registration.clone());
+                q.origin_override = h.origin.clone();
+                q.destination_override = h.destination.clone();
+                q.inbound_flight_override = h.inbound.clone();
+                q
+            } else {
+                airlines::parse_flight_query("", target_date, None)
+            };
+
+            if cli.save && !q.raw_input.is_empty() {
+                push_history(&mut history, &q);
+            }
+
+            if q.raw_input.is_empty() {
+                let mut s = FlightSnapshot::empty(q);
+                s.status_text = "No flight selected".to_string();
+                s.source_statuses = aggregator.probe_all_sources(&source_sel).await;
+                s
+            } else {
+                aggregator.fetch(&q, &source_sel, &[], &[]).await
+            }
         };
-        print_once_summary(&snap);
+
+        if cli.json {
+            print_json_summary(&snap, &history);
+        } else {
+            print_once_summary(&snap);
+        }
         return Ok(());
     }
 
@@ -127,6 +170,134 @@ async fn main() -> Result<()> {
     terminal.show_cursor()?;
 
     res
+}
+
+fn print_json_summary(snap: &FlightSnapshot, history: &[HistoryEntry]) {
+    use crate::airports::{compass_cardinal, haversine_nm};
+    use chrono::Utc;
+
+    let dep_countdown_min = snap
+        .departure
+        .estimated_utc
+        .or(snap.departure.scheduled_utc)
+        .map(|dt| (dt - Utc::now()).num_minutes());
+
+    let route_distance_nm = match (&snap.departure.airport, &snap.arrival.airport) {
+        (Some(d), Some(a)) => Some(haversine_nm(d.lat, d.lon, a.lat, a.lon).round() as i64),
+        _ => None,
+    };
+
+    let block_minutes = match (snap.departure.scheduled_utc, snap.arrival.scheduled_utc) {
+        (Some(d), Some(a)) if a > d => Some((a - d).num_minutes()),
+        _ => None,
+    };
+
+    let payload = serde_json::json!({
+        "has_flight": !snap.query.raw_input.is_empty(),
+        "flight": snap.query.iata_flight.as_deref().or(snap.query.icao_callsign.as_deref()).unwrap_or(&snap.query.raw_input),
+        "title": snap.query.display_title(),
+        "callsign": snap.query.icao_callsign,
+        "airline": snap.airline_name,
+        "date": snap.query.date.format("%Y-%m-%d").to_string(),
+        "phase": format!("{:?}", snap.phase),
+        "phase_label": snap.phase.label(),
+        "status_text": snap.status_text,
+        "route_distance_nm": route_distance_nm,
+        "block_minutes": block_minutes,
+        "departure": {
+            "code": snap.departure.display_code(),
+            "city": snap.departure.display_city(),
+            "scheduled": snap.departure.scheduled_local,
+            "estimated": snap.departure.estimated_local,
+            "runway_time": snap.departure.actual_local,
+            "terminal": snap.departure.terminal,
+            "gate": snap.departure.gate,
+            "runway": snap.departure.runway,
+            "delay_minutes": snap.departure.delay_minutes,
+            "countdown_minutes": dep_countdown_min,
+        },
+        "arrival": {
+            "code": snap.arrival.display_code(),
+            "city": snap.arrival.display_city(),
+            "scheduled": snap.arrival.scheduled_local,
+            "estimated": snap.arrival.estimated_local,
+            "predicted": snap.arrival.predicted_local,
+            "terminal": snap.arrival.terminal,
+            "gate": snap.arrival.gate,
+            "baggage": snap.arrival.baggage_belt,
+            "delay_minutes": snap.arrival.delay_minutes,
+        },
+        "aircraft": {
+            "registration": snap.aircraft.registration,
+            "hex": snap.aircraft.hex,
+            "type": snap.aircraft.icao_type,
+            "model": snap.aircraft.model,
+            "operator": snap.aircraft.operator,
+        },
+        "telemetry": snap.telemetry.as_ref().map(|t| serde_json::json!({
+            "alt_ft": t.alt_baro_ft,
+            "gs_kts": t.ground_speed_kts.map(|v| v.round() as i64),
+            "track_deg": t.track_deg.map(|v| v.round() as i64),
+            "cardinal": t.track_deg.map(compass_cardinal),
+            "vertical_rate_fpm": t.vertical_rate_fpm,
+            "squawk": t.squawk,
+            "percent_complete": t.percent_complete.map(|v| v.round() as i64),
+            "dist_remaining_nm": t.dist_remaining_nm.map(|v| v.round() as i64),
+            "time_remaining": t.time_remaining_str,
+            "eta_local": t.eta_local_str,
+            "source": t.source,
+        })),
+        "inbound": snap.inbound.as_ref().map(|i| serde_json::json!({
+            "callsign": i.callsign,
+            "origin": i.origin.as_ref().map(|a| a.iata.as_str()),
+            "destination": i.destination.as_ref().map(|a| a.iata.as_str()),
+            "live": i.telemetry.is_some(),
+            "alt_ft": i.telemetry.as_ref().and_then(|t| t.alt_baro_ft),
+            "gs_kts": i.telemetry.as_ref().and_then(|t| t.ground_speed_kts).map(|v| v.round() as i64),
+            "dist_nm": i.distance_to_dest_nm.map(|d| d.round() as i64),
+            "eta_min": i.eta_minutes,
+            "progress_pct": i.progress_pct.map(|p| p.round() as i64),
+        })),
+        "faa": {
+            "checked": snap.faa_checked,
+            "normal": snap.faa_checked && snap.faa_alerts.is_empty(),
+            "alerts": snap.faa_alerts.iter().map(|a| serde_json::json!({
+                "airport": a.airport_iata,
+                "severity": format!("{:?}", a.severity),
+                "summary": a.summary,
+            })).collect::<Vec<_>>(),
+        },
+        "weather": {
+            "dep_cat": snap.departure_metar.as_ref().and_then(|m| m.flight_category.as_deref()),
+            "dep_summary": snap.departure_metar.as_ref().map(|m| m.summary_line()),
+            "arr_cat": snap.arrival_metar.as_ref().and_then(|m| m.flight_category.as_deref()),
+            "arr_summary": snap.arrival_metar.as_ref().map(|m| m.summary_line()),
+        },
+        "wifi": snap.inflight_wifi.as_ref().map(|w| serde_json::json!({
+            "provider": w.provider_name,
+            "satcom": w.satcom_status,
+        })),
+        "opensky_credits": snap.opensky_credits_remaining,
+        "sources": snap.source_statuses.iter().map(|s| serde_json::json!({
+            "tag": s.kind.short_tag(),
+            "label": s.kind.label(),
+            "health": format!("{:?}", s.health),
+            "detail": s.detail,
+        })).collect::<Vec<_>>(),
+        "recent_legs": snap.recent_legs.iter().take(5).map(|l| serde_json::json!({
+            "callsign": l.callsign,
+            "dep": l.departure_iata.as_deref().or(l.departure_icao.as_deref()).unwrap_or("???"),
+            "arr": l.arrival_iata.as_deref().or(l.arrival_icao.as_deref()).unwrap_or(if l.is_current { "LIVE" } else { "???" }),
+            "time_local": l.first_seen.with_timezone(&Local).format("%m/%d %H:%M").to_string(),
+            "is_current": l.is_current,
+            "is_inbound": l.is_inbound,
+        })).collect::<Vec<_>>(),
+        "history": history.iter().take(6).collect::<Vec<_>>(),
+    });
+
+    if let Ok(s) = serde_json::to_string(&payload) {
+        println!("{s}");
+    }
 }
 
 fn print_once_summary(snap: &FlightSnapshot) {

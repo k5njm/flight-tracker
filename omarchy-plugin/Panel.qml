@@ -12,6 +12,8 @@ Panel {
   moduleName: "nick.flight-tracker"
   ipcTarget: "nick.flight-tracker"
   manageIpc: false
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
 
   readonly property string binaryPath: Quickshell.env("HOME") + "/.local/bin/flight-tracker"
   readonly property color foreground: Color.popups.text
@@ -402,9 +404,14 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.isLiveInflight
-                  ? (root.data.telemetry.alt_ft !== null ? String(root.data.telemetry.alt_ft) + " ft" : "--")
-                  : (root.safeStr(root.data.departure.estimated || root.data.departure.scheduled, "--") + root.formatDelay(root.data.departure.delay_minutes))
+                text: {
+                  if (!root.data) return "--"
+                  if (root.isLiveInflight) {
+                    return root.data.telemetry && root.data.telemetry.alt_ft !== null ? String(root.data.telemetry.alt_ft) + " ft" : "--"
+                  }
+                  if (!root.data.departure) return "--"
+                  return root.safeStr(root.data.departure.estimated || root.data.departure.scheduled, "--") + root.formatDelay(root.data.departure.delay_minutes)
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -423,9 +430,14 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.isLiveInflight
-                  ? (root.data.telemetry.gs_kts !== null ? String(root.data.telemetry.gs_kts) + " kts" : "--")
-                  : (root.safeStr(root.data.arrival.estimated || root.data.arrival.scheduled, "--") + root.formatDelay(root.data.arrival.delay_minutes))
+                text: {
+                  if (!root.data) return "--"
+                  if (root.isLiveInflight) {
+                    return root.data.telemetry && root.data.telemetry.gs_kts !== null ? String(root.data.telemetry.gs_kts) + " kts" : "--"
+                  }
+                  if (!root.data.arrival) return "--"
+                  return root.safeStr(root.data.arrival.estimated || root.data.arrival.scheduled, "--") + root.formatDelay(root.data.arrival.delay_minutes)
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -445,9 +457,13 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.isLiveInflight
-                  ? (root.data.telemetry.dist_remaining_nm !== null ? String(root.data.telemetry.dist_remaining_nm) + " nm" : "--")
-                  : root.formatTermGate(root.data.departure)
+                text: {
+                  if (!root.data) return "--"
+                  if (root.isLiveInflight) {
+                    return root.data.telemetry && root.data.telemetry.dist_remaining_nm !== null ? String(root.data.telemetry.dist_remaining_nm) + " nm" : "--"
+                  }
+                  return root.formatTermGate(root.data.departure)
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -466,9 +482,14 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.isLiveInflight
-                  ? root.safeStr(root.data.telemetry.time_remaining || root.data.telemetry.eta_local, "--")
-                  : root.safeStr(root.data.arrival.predicted || root.formatTermGate(root.data.arrival), "--")
+                text: {
+                  if (!root.data) return "--"
+                  if (root.isLiveInflight) {
+                    return root.data.telemetry ? root.safeStr(root.data.telemetry.time_remaining || root.data.telemetry.eta_local, "--") : "--"
+                  }
+                  if (!root.data.arrival) return "--"
+                  return root.safeStr(root.data.arrival.predicted || root.formatTermGate(root.data.arrival), "--")
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -488,11 +509,14 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.isLiveInflight
-                  ? (root.data.telemetry.vertical_rate_fpm !== null ? String(root.data.telemetry.vertical_rate_fpm) + " fpm" : "--")
-                  : (root.data.inbound
-                    ? (String(root.data.inbound.callsign || "--") + (root.data.inbound.progress_pct !== null ? " (" + String(root.data.inbound.progress_pct) + "%)" : ""))
-                    : "--")
+                text: {
+                  if (!root.data) return "--"
+                  if (root.isLiveInflight) {
+                    return root.data.telemetry && root.data.telemetry.vertical_rate_fpm !== null ? String(root.data.telemetry.vertical_rate_fpm) + " fpm" : "--"
+                  }
+                  if (!root.data.inbound) return "--"
+                  return String(root.data.inbound.callsign || "--") + (root.data.inbound.progress_pct !== null ? " (" + String(root.data.inbound.progress_pct) + "%)" : "")
+                }
                 color: root.hasLiveInbound && !root.isLiveInflight ? root.accent : root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -511,9 +535,13 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.isLiveInflight
-                  ? (root.data.telemetry.track_deg !== null ? String(root.data.telemetry.track_deg) + "\u00b0 " + root.safeStr(root.data.telemetry.cardinal, "") : "--")
-                  : (root.data.inbound && root.data.inbound.eta_min !== null ? root.formatDuration(root.data.inbound.eta_min) : "--")
+                text: {
+                  if (!root.data) return "--"
+                  if (root.isLiveInflight) {
+                    return root.data.telemetry && root.data.telemetry.track_deg !== null ? String(root.data.telemetry.track_deg) + "\u00b0 " + root.safeStr(root.data.telemetry.cardinal, "") : "--"
+                  }
+                  return root.data.inbound && root.data.inbound.eta_min !== null ? root.formatDuration(root.data.inbound.eta_min) : "--"
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -533,9 +561,13 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.data.aircraft && root.data.aircraft.registration
-                  ? (String(root.data.aircraft.registration) + (root.data.aircraft.type ? " \u00b7 " + String(root.data.aircraft.type) : ""))
-                  : root.safeStr(root.data.aircraft ? root.data.aircraft.model : null, "--")
+                text: {
+                  if (!root.data || !root.data.aircraft) return "--"
+                  if (root.data.aircraft.registration) {
+                    return String(root.data.aircraft.registration) + (root.data.aircraft.type ? " \u00b7 " + String(root.data.aircraft.type) : "")
+                  }
+                  return root.safeStr(root.data.aircraft.model, "--")
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body

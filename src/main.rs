@@ -1,0 +1,768 @@
+mod airlines;
+mod airports;
+mod config;
+mod demo;
+mod map_data;
+mod models;
+mod providers;
+mod sources;
+mod ui;
+
+use anyhow::Result;
+use chrono::{Local, NaiveDate};
+use clap::Parser;
+use config::{AppConfig, HistoryEntry};
+use crossterm::{
+    event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use demo::{DemoScenario, build_demo_snapshot};
+use futures::StreamExt;
+use models::{FlightQuery, FlightSnapshot};
+use providers::FlightAggregator;
+use ratatui::{Terminal, backend::CrosstermBackend};
+use sources::{SourceKind, SourceSelection, SourceStatus};
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use ui::{ActiveModal, UiState};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "flight-tracker",
+    version,
+    about = "Native Rust glass-cockpit TUI flight tracker with 4-tier intelligent data sources (Local SDR, Home Tailscale, Airplane Wi-Fi, Public APIs)"
+)]
+struct Cli {
+    /// Flight number or callsign (e.g. "WN 53", "WN53", "SWA457", "UA123")
+    flight: Option<String>,
+
+    /// Flight date in YYYY-MM-DD (defaults to today)
+    #[arg(short, long)]
+    date: Option<String>,
+
+    /// Departure airport IATA/ICAO override (e.g. LAS)
+    #[arg(long)]
+    from: Option<String>,
+
+    /// Arrival airport IATA/ICAO override (e.g. DAL)
+    #[arg(long)]
+    to: Option<String>,
+
+    /// Inbound flight number/callsign (e.g. WN457 or SWA457) for pre-flight inbound tracking
+    #[arg(long)]
+    inbound: Option<String>,
+
+    /// Aircraft tail / registration override (e.g. N8922Q)
+    #[arg(short, long)]
+    reg: Option<String>,
+
+    /// Data source mode: auto (default), internet, wifi, home, local
+    #[arg(short, long, default_value = "auto")]
+    source: String,
+
+    /// Force probing onboard airplane Wi-Fi endpoints immediately on startup
+    #[arg(long)]
+    inflight: bool,
+
+    /// Launch interactive live Demo mode (Southwest Onboard Wi-Fi / Pre-Flight Inbound)
+    #[arg(long)]
+    demo: bool,
+
+    /// Non-interactive one-shot summary check (for scripting or quick verification)
+    #[arg(long)]
+    once: bool,
+}
+
+enum AppEvent {
+    SnapshotReady(FlightSnapshot),
+    WifiProbeDone(Option<models::InflightWifiState>),
+    SourcesProbed(Vec<SourceStatus>),
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg = AppConfig::load();
+    let aggregator = Arc::new(FlightAggregator::new(&cfg));
+    let mut source_sel = SourceSelection::from_cli(&cli.source);
+    if cli.inflight {
+        source_sel.airplane_wifi = true;
+    }
+
+    let today = Local::now().date_naive();
+    let target_date = cli
+        .date
+        .as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+        .unwrap_or(today);
+
+    if cli.once {
+        let snap = if cli.demo {
+            build_demo_snapshot(DemoScenario::InflightSouthwestWifi, 0)
+        } else {
+            let input = cli.flight.as_deref().unwrap_or("WN53");
+            let mut q = airlines::parse_flight_query(input, target_date, cli.reg.clone());
+            q.origin_override = cli.from.clone();
+            q.destination_override = cli.to.clone();
+            q.inbound_flight_override = cli.inbound.clone();
+            aggregator.fetch(&q, &source_sel, &[], &[]).await
+        };
+        print_once_summary(&snap);
+        return Ok(());
+    }
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let res = run_app(&mut terminal, cli, cfg, aggregator, source_sel, target_date).await;
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    res
+}
+
+fn print_once_summary(snap: &FlightSnapshot) {
+    println!(
+        "{} | {} | {}",
+        snap.query.display_title(),
+        snap.airline_name.as_deref().unwrap_or("Unknown Airline"),
+        snap.phase.label()
+    );
+    println!(
+        "Route: {} ({}) -> {} ({})",
+        snap.departure.display_code(),
+        snap.departure.display_city(),
+        snap.arrival.display_code(),
+        snap.arrival.display_city()
+    );
+    if let Some(reg) = &snap.aircraft.registration {
+        println!(
+            "Aircraft: {} {} (hex {})",
+            reg,
+            snap.aircraft
+                .model
+                .as_deref()
+                .or(snap.aircraft.icao_type.as_deref())
+                .unwrap_or(""),
+            snap.aircraft.hex.as_deref().unwrap_or("—")
+        );
+    }
+    if let Some(t) = &snap.telemetry {
+        println!(
+            "Telemetry [{}]: alt={:?}ft gs={:?}kts trk={:?}° vs={:?}fpm pos=({:?}, {:?})",
+            t.source,
+            t.alt_baro_ft,
+            t.ground_speed_kts,
+            t.track_deg,
+            t.vertical_rate_fpm,
+            t.lat,
+            t.lon
+        );
+    }
+    if let Some(inb) = &snap.inbound {
+        let orig = inb.origin.as_ref().map(|a| a.iata.as_str()).unwrap_or("???");
+        let dest = inb
+            .destination
+            .as_ref()
+            .map(|a| a.iata.as_str())
+            .unwrap_or("???");
+        println!(
+            "Inbound: {} ({} -> {}) dist={:?}nm eta={:?}m live={}",
+            inb.callsign,
+            orig,
+            dest,
+            inb.distance_to_dest_nm.map(|d| d.round()),
+            inb.eta_minutes,
+            inb.telemetry.is_some()
+        );
+    }
+    if !snap.recent_legs.is_empty() {
+        println!("Recent Legs ({}):", snap.recent_legs.len());
+        for l in snap.recent_legs.iter().take(4) {
+            println!(
+                "  {} {} -> {}{}{}",
+                l.callsign,
+                l.departure_iata
+                    .as_deref()
+                    .or(l.departure_icao.as_deref())
+                    .unwrap_or("???"),
+                l.arrival_iata
+                    .as_deref()
+                    .or(l.arrival_icao.as_deref())
+                    .unwrap_or("???"),
+                if l.is_current { " [CURRENT]" } else { "" },
+                if l.is_inbound { " [INBOUND]" } else { "" },
+            );
+        }
+    }
+    println!("Source Status:");
+    for st in &snap.source_statuses {
+        println!("  - {:<26} {:?}: {}", st.kind.label(), st.health, st.detail);
+    }
+}
+
+async fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    cli: Cli,
+    cfg: AppConfig,
+    aggregator: Arc<FlightAggregator>,
+    mut source_sel: SourceSelection,
+    initial_date: NaiveDate,
+) -> Result<()> {
+    let refresh_interval = Duration::from_secs(cfg.refresh_secs());
+    let mut history = AppConfig::load_history();
+
+    let mut demo_mode: Option<DemoScenario> = if cli.demo {
+        Some(DemoScenario::InflightSouthwestWifi)
+    } else {
+        None
+    };
+    let mut demo_tick: u64 = 0;
+
+    let initial_input = cli.flight.clone().or_else(|| {
+        if cli.reg.is_some() {
+            cli.reg.clone()
+        } else {
+            history.first().map(|h| h.query.clone())
+        }
+    });
+
+    let mut active_query: Option<FlightQuery> = initial_input.as_deref().map(|s| {
+        let mut q = airlines::parse_flight_query(s, initial_date, cli.reg.clone());
+        q.origin_override = cli.from.clone();
+        q.destination_override = cli.to.clone();
+        q.inbound_flight_override = cli.inbound.clone();
+        q
+    });
+
+    let mut snapshot = if let Some(scen) = demo_mode {
+        build_demo_snapshot(scen, 0)
+    } else if let Some(ref q) = active_query {
+        FlightSnapshot::empty(q.clone())
+    } else {
+        let placeholder = airlines::parse_flight_query("", initial_date, None);
+        let mut s = FlightSnapshot::empty(placeholder);
+        s.status_text =
+            "Enter a flight number (e.g. WN 53) or press [d] for Demo · [S] for Data Sources"
+                .to_string();
+        s
+    };
+
+    let mut modal = if demo_mode.is_none() && active_query.is_none() && !cli.inflight {
+        ActiveModal::Search
+    } else {
+        ActiveModal::None
+    };
+
+    let mut search_flight = cli.flight.unwrap_or_default();
+    let mut search_date = initial_date.format("%Y-%m-%d").to_string();
+    let mut search_from = cli.from.unwrap_or_default();
+    let mut search_to = cli.to.unwrap_or_default();
+    let mut search_inbound_or_reg = cli.inbound.or(cli.reg).unwrap_or_default();
+    let mut search_field: usize = 0;
+    let mut history_selected: usize = 0;
+    let mut focus_inbound = active_query
+        .as_ref()
+        .is_some_and(|q| q.inbound_flight_override.is_some());
+    let mut is_loading = false;
+    let mut last_refresh = Instant::now();
+    let mut toast: Option<(String, Instant)> = None;
+
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(8);
+
+    if demo_mode.is_none() {
+        if let Some(ref q) = active_query {
+            push_history(&mut history, q);
+            is_loading = true;
+            spawn_fetch(
+                aggregator.clone(),
+                q.clone(),
+                source_sel.clone(),
+                Vec::new(),
+                Vec::new(),
+                tx.clone(),
+            );
+        } else {
+            // Even when starting on the search modal, probe all 4 source tiers in the background
+            let agg = aggregator.clone();
+            let sel = source_sel.clone();
+            let tx2 = tx.clone();
+            tokio::spawn(async move {
+                let statuses = agg.probe_all_sources(&sel).await;
+                let _ = tx2.send(AppEvent::SourcesProbed(statuses)).await;
+            });
+        }
+    }
+
+    let mut events = EventStream::new();
+    let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
+
+    loop {
+        if let Some((_, ts)) = &toast {
+            if ts.elapsed() > Duration::from_secs(4) {
+                toast = None;
+            }
+        }
+
+        let next_refresh_secs = if demo_mode.is_some() {
+            1
+        } else {
+            refresh_interval
+                .saturating_sub(last_refresh.elapsed())
+                .as_secs()
+        };
+
+        terminal.draw(|f| {
+            let state = UiState {
+                snapshot: &snapshot,
+                cfg: &cfg,
+                source_sel: &source_sel,
+                is_loading,
+                next_refresh_secs,
+                focus_inbound,
+                modal: &modal,
+                search_flight: &search_flight,
+                search_date: &search_date,
+                search_from: &search_from,
+                search_to: &search_to,
+                search_inbound_or_reg: &search_inbound_or_reg,
+                search_field,
+                history: &history,
+                history_selected,
+                toast: toast.as_ref().map(|(m, _)| m.as_str()),
+            };
+            ui::render(f, &state);
+        })?;
+
+        tokio::select! {
+            _ = ui_tick.tick() => {
+                if let Some(scen) = demo_mode {
+                    demo_tick = demo_tick.wrapping_add(1);
+                    if demo_tick % 4 == 0 {
+                        snapshot = build_demo_snapshot(scen, demo_tick / 4);
+                    }
+                } else if !is_loading && last_refresh.elapsed() >= refresh_interval {
+                    if let Some(ref q) = active_query {
+                        is_loading = true;
+                        last_refresh = Instant::now();
+                        spawn_fetch(
+                            aggregator.clone(),
+                            q.clone(),
+                            source_sel.clone(),
+                            snapshot.trail.clone(),
+                            snapshot.altitude_history.clone(),
+                            tx.clone(),
+                        );
+                    }
+                }
+            }
+
+            Some(app_ev) = rx.recv() => {
+                match app_ev {
+                    AppEvent::SnapshotReady(new_snap) => {
+                        is_loading = false;
+                        last_refresh = Instant::now();
+                        if demo_mode.is_none() {
+                            snapshot = new_snap;
+                        }
+                    }
+                    AppEvent::SourcesProbed(statuses) => {
+                        is_loading = false;
+                        snapshot.source_statuses = statuses;
+                    }
+                    AppEvent::WifiProbeDone(wifi_opt) => {
+                        is_loading = false;
+                        if let Some(wifi) = wifi_opt {
+                            let label = wifi.provider_name.clone();
+                            snapshot.inflight_wifi = Some(wifi.clone());
+                            if snapshot.telemetry.is_none() {
+                                snapshot.telemetry = Some(wifi.telemetry);
+                            }
+                            if !snapshot.active_sources.contains(&label) {
+                                snapshot.active_sources.insert(0, label.clone());
+                            }
+                            toast = Some((format!("Connected to {label}!"), Instant::now()));
+                        } else {
+                            toast = Some((
+                                "No onboard airplane Wi-Fi portal detected on current network".to_string(),
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            Some(Ok(ev)) = events.next() => {
+                if let Event::Key(key) = ev {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                        break;
+                    }
+
+                    match modal {
+                        ActiveModal::Search => {
+                            if handle_search_key(
+                                key,
+                                &mut search_flight,
+                                &mut search_date,
+                                &mut search_from,
+                                &mut search_to,
+                                &mut search_inbound_or_reg,
+                                &mut search_field,
+                            ) {
+                                modal = ActiveModal::None;
+                                demo_mode = None;
+                                let d = NaiveDate::parse_from_str(search_date.trim(), "%Y-%m-%d")
+                                    .unwrap_or_else(|_| Local::now().date_naive());
+                                let (reg_ov, inb_ov) = classify_inbound_or_reg(&search_inbound_or_reg);
+                                let q_input = if search_flight.trim().is_empty() {
+                                    reg_ov.clone().or(inb_ov.clone()).unwrap_or_default()
+                                } else {
+                                    search_flight.trim().to_string()
+                                };
+                                if !q_input.is_empty() {
+                                    let mut q = airlines::parse_flight_query(&q_input, d, reg_ov);
+                                    q.origin_override = non_empty_upper(&search_from);
+                                    q.destination_override = non_empty_upper(&search_to);
+                                    q.inbound_flight_override = inb_ov;
+                                    push_history(&mut history, &q);
+                                    snapshot = FlightSnapshot::empty(q.clone());
+                                    focus_inbound = q.inbound_flight_override.is_some();
+                                    active_query = Some(q.clone());
+                                    is_loading = true;
+                                    last_refresh = Instant::now();
+                                    spawn_fetch(
+                                        aggregator.clone(),
+                                        q,
+                                        source_sel.clone(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                        tx.clone(),
+                                    );
+                                }
+                            } else if key.code == KeyCode::Esc {
+                                modal = ActiveModal::None;
+                            }
+                        }
+
+                        ActiveModal::Sources => match key.code {
+                            KeyCode::Esc | KeyCode::Char('S') => {
+                                modal = ActiveModal::None;
+                                if demo_mode.is_none() {
+                                    if let Some(ref q) = active_query {
+                                        is_loading = true;
+                                        last_refresh = Instant::now();
+                                        spawn_fetch(
+                                            aggregator.clone(),
+                                            q.clone(),
+                                            source_sel.clone(),
+                                            snapshot.trail.clone(),
+                                            snapshot.altitude_history.clone(),
+                                            tx.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                            KeyCode::Char('1') => source_sel.toggle(SourceKind::Internet),
+                            KeyCode::Char('2') => source_sel.toggle(SourceKind::AirplaneWifi),
+                            KeyCode::Char('3') => source_sel.toggle(SourceKind::HomeAdsb),
+                            KeyCode::Char('4') => source_sel.toggle(SourceKind::LocalAdsb),
+                            KeyCode::Char('a') => {
+                                source_sel.reset_auto();
+                                toast = Some(("All 4 data sources reset to AUTO".into(), Instant::now()));
+                            }
+                            KeyCode::Char('p') => {
+                                is_loading = true;
+                                toast = Some(("Probing all 4 data sources...".into(), Instant::now()));
+                                let agg = aggregator.clone();
+                                let sel = source_sel.clone();
+                                let tx2 = tx.clone();
+                                tokio::spawn(async move {
+                                    let statuses = agg.probe_all_sources(&sel).await;
+                                    let _ = tx2.send(AppEvent::SourcesProbed(statuses)).await;
+                                });
+                            }
+                            _ => {}
+                        },
+
+                        ActiveModal::History => match key.code {
+                            KeyCode::Esc | KeyCode::Char('h') => modal = ActiveModal::None,
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                history_selected = history_selected.saturating_sub(1);
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if !history.is_empty() {
+                                    history_selected = (history_selected + 1).min(history.len() - 1);
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if let Some(entry) = history.get(history_selected).cloned() {
+                                    modal = ActiveModal::None;
+                                    demo_mode = None;
+                                    let d = NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d")
+                                        .unwrap_or_else(|_| Local::now().date_naive());
+                                    let mut q = airlines::parse_flight_query(
+                                        &entry.query,
+                                        d,
+                                        entry.registration.clone(),
+                                    );
+                                    q.origin_override = entry.origin.clone();
+                                    q.destination_override = entry.destination.clone();
+                                    q.inbound_flight_override = entry.inbound.clone();
+                                    snapshot = FlightSnapshot::empty(q.clone());
+                                    focus_inbound = q.inbound_flight_override.is_some();
+                                    active_query = Some(q.clone());
+                                    is_loading = true;
+                                    last_refresh = Instant::now();
+                                    spawn_fetch(
+                                        aggregator.clone(),
+                                        q,
+                                        source_sel.clone(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                        tx.clone(),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        },
+
+                        ActiveModal::Help => match key.code {
+                            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                                modal = ActiveModal::None;
+                            }
+                            _ => {}
+                        },
+
+                        ActiveModal::None => match key.code {
+                            KeyCode::Char('q') => break,
+                            KeyCode::Char('/') | KeyCode::Char('s') => {
+                                modal = ActiveModal::Search;
+                                search_field = 0;
+                            }
+                            KeyCode::Char('S') => {
+                                modal = ActiveModal::Sources;
+                                if snapshot.source_statuses.is_empty() {
+                                    is_loading = true;
+                                    let agg = aggregator.clone();
+                                    let sel = source_sel.clone();
+                                    let tx2 = tx.clone();
+                                    tokio::spawn(async move {
+                                        let statuses = agg.probe_all_sources(&sel).await;
+                                        let _ = tx2.send(AppEvent::SourcesProbed(statuses)).await;
+                                    });
+                                }
+                            }
+                            KeyCode::Char('h') => {
+                                history_selected = 0;
+                                modal = ActiveModal::History;
+                            }
+                            KeyCode::Char('?') => modal = ActiveModal::Help,
+                            KeyCode::Char('i') => {
+                                focus_inbound = !focus_inbound;
+                                toast = Some((
+                                    if focus_inbound {
+                                        "Focused on inbound aircraft".to_string()
+                                    } else {
+                                        "Focused on primary flight".to_string()
+                                    },
+                                    Instant::now(),
+                                ));
+                            }
+                            KeyCode::Char('d') => {
+                                let next = match demo_mode {
+                                    None => DemoScenario::InflightSouthwestWifi,
+                                    Some(DemoScenario::InflightSouthwestWifi) => DemoScenario::PreflightInbound,
+                                    Some(DemoScenario::PreflightInbound) => {
+                                        demo_mode = None;
+                                        toast = Some(("Exited Demo mode".to_string(), Instant::now()));
+                                        if let Some(ref q) = active_query {
+                                            is_loading = true;
+                                            spawn_fetch(
+                                                aggregator.clone(),
+                                                q.clone(),
+                                                source_sel.clone(),
+                                                Vec::new(),
+                                                Vec::new(),
+                                                tx.clone(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                };
+                                demo_mode = Some(next);
+                                demo_tick = 0;
+                                focus_inbound = next == DemoScenario::PreflightInbound;
+                                snapshot = build_demo_snapshot(next, 0);
+                                toast = Some((
+                                    match next {
+                                        DemoScenario::InflightSouthwestWifi => {
+                                            "Demo: Southwest In-Flight Wi-Fi (press d again for Pre-Flight Inbound)".to_string()
+                                        }
+                                        DemoScenario::PreflightInbound => {
+                                            "Demo: Pre-Flight Tracking Live Inbound Aircraft (press d again to exit)".to_string()
+                                        }
+                                    },
+                                    Instant::now(),
+                                ));
+                            }
+                            KeyCode::Char('w') => {
+                                is_loading = true;
+                                toast = Some(("Probing onboard airplane Wi-Fi...".to_string(), Instant::now()));
+                                let agg = aggregator.clone();
+                                let tx2 = tx.clone();
+                                tokio::spawn(async move {
+                                    let res = agg.probe_inflight_only().await;
+                                    let _ = tx2.send(AppEvent::WifiProbeDone(res)).await;
+                                });
+                            }
+                            KeyCode::Char('r') => {
+                                if demo_mode.is_none() {
+                                    if let Some(ref q) = active_query {
+                                        is_loading = true;
+                                        last_refresh = Instant::now();
+                                        toast = Some(("Refreshing live flight data...".to_string(), Instant::now()));
+                                        spawn_fetch(
+                                            aggregator.clone(),
+                                            q.clone(),
+                                            source_sel.clone(),
+                                            snapshot.trail.clone(),
+                                            snapshot.altitude_history.clone(),
+                                            tx.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn spawn_fetch(
+    aggregator: Arc<FlightAggregator>,
+    query: FlightQuery,
+    source_sel: SourceSelection,
+    trail: Vec<(f64, f64)>,
+    alt_history: Vec<u64>,
+    tx: mpsc::Sender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let snap = aggregator
+            .fetch(&query, &source_sel, &trail, &alt_history)
+            .await;
+        let _ = tx.send(AppEvent::SnapshotReady(snap)).await;
+    });
+}
+
+fn non_empty_upper(s: &str) -> Option<String> {
+    let t = s.trim().to_ascii_uppercase();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+/// Distinguish an aircraft tail registration (e.g. "N8922Q", "G-EUUU") from an inbound flight # (e.g. "WN457", "SWA457").
+fn classify_inbound_or_reg(raw: &str) -> (Option<String>, Option<String>) {
+    let t = raw.trim().to_ascii_uppercase();
+    if t.is_empty() {
+        return (None, None);
+    }
+    let compact: String = t.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if compact.starts_with('N')
+        && compact.len() >= 4
+        && compact.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
+    {
+        return (Some(compact), None);
+    }
+    if compact.contains('-') {
+        return (Some(compact), None);
+    }
+    (None, Some(t))
+}
+
+fn handle_search_key(
+    key: KeyEvent,
+    flight: &mut String,
+    date: &mut String,
+    from: &mut String,
+    to: &mut String,
+    inb: &mut String,
+    field: &mut usize,
+) -> bool {
+    match key.code {
+        KeyCode::Enter => return true,
+        KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 5,
+        KeyCode::BackTab | KeyCode::Up => *field = (*field + 4) % 5,
+        KeyCode::Backspace => {
+            target_buf(*field, flight, date, from, to, inb).pop();
+        }
+        KeyCode::Char(c) => {
+            if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                let buf = target_buf(*field, flight, date, from, to, inb);
+                if buf.len() < 16 {
+                    buf.push(c);
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn target_buf<'a>(
+    field: usize,
+    flight: &'a mut String,
+    date: &'a mut String,
+    from: &'a mut String,
+    to: &'a mut String,
+    inb: &'a mut String,
+) -> &'a mut String {
+    match field {
+        0 => flight,
+        1 => date,
+        2 => from,
+        3 => to,
+        _ => inb,
+    }
+}
+
+fn push_history(history: &mut Vec<HistoryEntry>, q: &FlightQuery) {
+    let key = q
+        .iata_flight
+        .clone()
+        .or_else(|| q.icao_callsign.clone())
+        .unwrap_or_else(|| q.raw_input.clone());
+    let date_s = q.date.format("%Y-%m-%d").to_string();
+    history.retain(|e| !(e.query.eq_ignore_ascii_case(&key) && e.date == date_s));
+    history.insert(
+        0,
+        HistoryEntry {
+            query: key,
+            date: date_s,
+            registration: q.registration_override.clone(),
+            origin: q.origin_override.clone(),
+            destination: q.destination_override.clone(),
+            inbound: q.inbound_flight_override.clone(),
+            label: q
+                .airline_name
+                .clone()
+                .unwrap_or_else(|| "Flight".to_string()),
+        },
+    );
+    history.truncate(20);
+    AppConfig::save_history(history);
+}

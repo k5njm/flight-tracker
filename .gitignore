@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+.env
+credentials.json
+*.db
+.DS_Store

@@ -69,3 +69,11 @@ flight-tracker WN53 --from LAS --to DAL --inbound WN457 --once
 cargo build --release
 cp target/release/flight-tracker ~/.local/bin/flight-tracker
 ```
+
+## Data Attribution
+
+* Live ADS-B telemetry: [adsb.lol](https://adsb.lol/) / [airplanes.live](https://airplanes.live/)
+* Aircraft leg history: [OpenSky Network](https://opensky-network.org/)
+* Airport delay & NAS status: [FAA NAS Status](https://nasstatus.faa.gov/)
+* Optional flight schedules, terminals & gates: [AeroDataBox](https://aerodatabox.com/)
+

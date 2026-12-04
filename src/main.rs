@@ -143,6 +143,29 @@ fn print_once_summary(snap: &FlightSnapshot) {
         snap.arrival.display_code(),
         snap.arrival.display_city()
     );
+    if snap.departure.scheduled_local.is_some() || snap.arrival.scheduled_local.is_some() {
+        println!(
+            "Schedule: DEP {} (Term {:?} Gate {:?} Rwy {:?} delay={:?}m) -> ARR {} (Term {:?} Gate {:?} Pred {:?} delay={:?}m)",
+            snap.departure
+                .estimated_local
+                .as_deref()
+                .or(snap.departure.scheduled_local.as_deref())
+                .unwrap_or("—"),
+            snap.departure.terminal,
+            snap.departure.gate,
+            snap.departure.runway,
+            snap.departure.delay_minutes,
+            snap.arrival
+                .estimated_local
+                .as_deref()
+                .or(snap.arrival.scheduled_local.as_deref())
+                .unwrap_or("—"),
+            snap.arrival.terminal,
+            snap.arrival.gate,
+            snap.arrival.predicted_local,
+            snap.arrival.delay_minutes,
+        );
+    }
     if let Some(reg) = &snap.aircraft.registration {
         println!(
             "Aircraft: {} {} (hex {})",

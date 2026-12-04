@@ -164,7 +164,14 @@ impl FlightAggregator {
             .unwrap_or(&query.raw_input);
         let sched_fut = async {
             if sel.internet {
-                self.schedule.fetch_flight(sched_num, query.date).await
+                self.schedule
+                    .fetch_flight(
+                        sched_num,
+                        query.date,
+                        query.origin_override.as_deref(),
+                        query.destination_override.as_deref(),
+                    )
+                    .await
             } else {
                 None
             }
@@ -248,19 +255,25 @@ impl FlightAggregator {
             } else {
                 snap.departure.terminal = sched.departure.terminal;
                 snap.departure.gate = sched.departure.gate;
+                snap.departure.runway = sched.departure.runway;
                 snap.departure.scheduled_local = sched.departure.scheduled_local;
                 snap.departure.estimated_local = sched.departure.estimated_local;
+                snap.departure.predicted_local = sched.departure.predicted_local;
                 snap.departure.actual_local = sched.departure.actual_local;
+                snap.departure.delay_minutes = sched.departure.delay_minutes;
             }
             if snap.arrival.airport.is_none() {
                 snap.arrival = sched.arrival;
             } else {
                 snap.arrival.terminal = sched.arrival.terminal;
                 snap.arrival.gate = sched.arrival.gate;
+                snap.arrival.runway = sched.arrival.runway;
                 snap.arrival.baggage_belt = sched.arrival.baggage_belt;
                 snap.arrival.scheduled_local = sched.arrival.scheduled_local;
                 snap.arrival.estimated_local = sched.arrival.estimated_local;
+                snap.arrival.predicted_local = sched.arrival.predicted_local;
                 snap.arrival.actual_local = sched.arrival.actual_local;
+                snap.arrival.delay_minutes = sched.arrival.delay_minutes;
             }
             merge_aircraft(&mut snap.aircraft, sched.aircraft);
         }

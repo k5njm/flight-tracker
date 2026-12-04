@@ -156,17 +156,25 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
         ])
         .split(inner);
 
-    // Departure column
+    // Departure column: prefer revised -> scheduled for gate departure time (runwayTime is wheels-up!)
     let dep_time = snap
         .departure
-        .actual_local
+        .estimated_local
         .as_deref()
-        .or(snap.departure.estimated_local.as_deref())
         .or(snap.departure.scheduled_local.as_deref())
+        .or(snap.departure.actual_local.as_deref())
         .unwrap_or("—");
+    let dep_delay_span = match snap.departure.delay_minutes {
+        Some(m) if m >= 10 => Span::styled(format!(" (+{m}m)"), Style::default().fg(CORAL).add_modifier(Modifier::BOLD)),
+        Some(m) if m > 0 => Span::styled(format!(" (+{m}m)"), Style::default().fg(AMBER)),
+        Some(m) if m < 0 => Span::styled(format!(" ({m}m)"), Style::default().fg(EMERALD)),
+        Some(0) => Span::styled(" (on time)", Style::default().fg(EMERALD)),
+        _ => Span::raw(""),
+    };
     let dep_gate = format_gate(
         snap.departure.terminal.as_deref(),
         snap.departure.gate.as_deref(),
+        snap.departure.runway.as_deref(),
         None,
     );
     let dep_lines = vec![
@@ -184,15 +192,7 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
         Line::from(vec![
             Span::styled(" DEP ", Style::default().fg(MUTED)),
             Span::styled(dep_time, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-            if let Some(sched) = &snap.departure.scheduled_local {
-                if sched != dep_time {
-                    Span::styled(format!(" (sched {sched})"), Style::default().fg(MUTED))
-                } else {
-                    Span::raw("")
-                }
-            } else {
-                Span::raw("")
-            },
+            dep_delay_span,
         ]),
         Line::from(vec![
             Span::raw(" "),
@@ -317,17 +317,30 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
     // Arrival column
     let arr_time = snap
         .arrival
-        .actual_local
+        .estimated_local
         .as_deref()
-        .or(snap.arrival.estimated_local.as_deref())
         .or(snap.arrival.scheduled_local.as_deref())
+        .or(snap.arrival.actual_local.as_deref())
         .or(tel.and_then(|t| t.eta_local_str.as_deref()))
         .unwrap_or("—");
-    let arr_gate = format_gate(
+    let arr_delay_span = match snap.arrival.delay_minutes {
+        Some(m) if m >= 15 => Span::styled(format!(" (+{m}m)"), Style::default().fg(CORAL).add_modifier(Modifier::BOLD)),
+        Some(m) if m > 0 => Span::styled(format!(" (+{m}m)"), Style::default().fg(AMBER)),
+        Some(m) if m < 0 => Span::styled(format!(" ({m}m)"), Style::default().fg(EMERALD)),
+        Some(0) => Span::styled(" (on time)", Style::default().fg(EMERALD)),
+        _ => Span::raw(""),
+    };
+    let mut arr_gate = format_gate(
         snap.arrival.terminal.as_deref(),
         snap.arrival.gate.as_deref(),
+        snap.arrival.runway.as_deref(),
         snap.arrival.baggage_belt.as_deref(),
     );
+    if let Some(pred) = &snap.arrival.predicted_local {
+        if pred != arr_time {
+            arr_gate = format!("{arr_gate} · Pred {pred}");
+        }
+    }
     let arr_lines = vec![
         Line::from(vec![
             Span::styled(
@@ -343,6 +356,7 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
         Line::from(vec![
             Span::styled("ARR ", Style::default().fg(MUTED)),
             Span::styled(arr_time, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+            arr_delay_span,
             Span::raw(" "),
         ]),
         Line::from(vec![
@@ -356,13 +370,21 @@ pub fn render_route_hero(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
     );
 }
 
-fn format_gate(term: Option<&str>, gate: Option<&str>, bag: Option<&str>) -> String {
+fn format_gate(
+    term: Option<&str>,
+    gate: Option<&str>,
+    runway: Option<&str>,
+    bag: Option<&str>,
+) -> String {
     let mut parts = Vec::new();
     if let Some(t) = term {
         parts.push(format!("Term {t}"));
     }
     if let Some(g) = gate {
         parts.push(format!("Gate {g}"));
+    }
+    if let Some(r) = runway {
+        parts.push(format!("Rwy {r}"));
     }
     if let Some(b) = bag {
         parts.push(format!("Bag {b}"));

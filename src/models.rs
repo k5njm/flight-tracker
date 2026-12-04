@@ -1,4 +1,5 @@
 use crate::providers::faa::FaaAirportAlert;
+use crate::providers::weather::AirportMetar;
 use crate::sources::SourceStatus;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -213,6 +214,8 @@ pub struct FlightSnapshot {
     pub source_statuses: Vec<SourceStatus>,
     pub faa_alerts: Vec<FaaAirportAlert>,
     pub faa_checked: bool,
+    pub departure_metar: Option<AirportMetar>,
+    pub arrival_metar: Option<AirportMetar>,
     pub warnings: Vec<String>,
     pub opensky_credits_remaining: Option<i32>,
     pub last_updated: DateTime<Utc>,
@@ -241,6 +244,8 @@ impl FlightSnapshot {
             source_statuses: Vec::new(),
             faa_alerts: Vec::new(),
             faa_checked: false,
+            departure_metar: None,
+            arrival_metar: None,
             warnings: Vec::new(),
             opensky_credits_remaining: None,
             last_updated: Utc::now(),

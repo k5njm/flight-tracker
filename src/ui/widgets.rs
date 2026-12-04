@@ -1,9 +1,10 @@
-use crate::airports::compass_cardinal;
+use crate::airports::{compass_cardinal, haversine_nm};
 use crate::config::{AppConfig, HistoryEntry};
 use crate::models::{FlightPhase, FlightSnapshot};
 use crate::providers::faa::FaaAlertSeverity;
+use crate::providers::weather::AirportMetar;
 use crate::sources::{SourceHealth, SourceKind, SourceSelection, SourceStatus};
-use chrono::Local;
+use chrono::{Local, Utc};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -407,6 +408,11 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, snap: &FlightSnapshot, fo
         snap.telemetry.as_ref()
     };
 
+    let Some(t) = tel else {
+        render_preflight_briefing(frame, area, snap);
+        return;
+    };
+
     let title = if showing_inbound && snap.inbound.as_ref().and_then(|i| i.telemetry.as_ref()).is_some() {
         " COCKPIT TELEMETRY (INBOUND AIRCRAFT) "
     } else {
@@ -423,27 +429,6 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, snap: &FlightSnapshot, fo
         .border_style(Style::default().fg(BORDER));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let Some(t) = tel else {
-        let msg = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  No active airborne telemetry",
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "  Flight may be pre-flight or on the ground.",
-                Style::default().fg(MUTED),
-            )),
-            Line::from(Span::styled(
-                "  Tip: Press [/] to enter a tail # (e.g. N8632A) or [d] for Demo.",
-                Style::default().fg(SKY),
-            )),
-        ])
-        .wrap(Wrap { trim: true });
-        frame.render_widget(msg, inner);
-        return;
-    };
 
     let split = Layout::default()
         .direction(Direction::Vertical)
@@ -568,6 +553,148 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, snap: &FlightSnapshot, fo
             .style(Style::default().fg(SKY));
         frame.render_widget(spark, split[1]);
     }
+}
+
+fn render_preflight_briefing(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {
+    let block = Block::default()
+        .title(Span::styled(
+            " PRE-FLIGHT BRIEFING & AIRPORT WEATHER ",
+            Style::default().fg(SKY).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Countdown to departure
+    if let Some(dep_utc) = snap.departure.estimated_utc.or(snap.departure.scheduled_utc) {
+        let mins = (dep_utc - Utc::now()).num_minutes();
+        let (cd_str, cd_col) = if mins > 60 {
+            (format!("Departs in {}h {:02}m", mins / 60, mins % 60), EMERALD)
+        } else if mins > 0 {
+            (format!("Departs in {}m (Boarding soon)", mins), AMBER)
+        } else {
+            (format!("Scheduled {}m ago", -mins), AMBER)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(" T-MINUS ", Style::default().fg(MUTED)),
+            Span::styled(cd_str, Style::default().fg(cd_col).add_modifier(Modifier::BOLD)),
+        ]));
+    }
+
+    // Departure breakdown
+    if let Some(sched) = &snap.departure.scheduled_local {
+        let rev = snap.departure.estimated_local.as_deref().unwrap_or(sched);
+        let rwy = snap
+            .departure
+            .actual_local
+            .as_deref()
+            .map(|t| format!(" · Wheels-up {t}"))
+            .unwrap_or_default();
+        let rwy_id = snap
+            .departure
+            .runway
+            .as_deref()
+            .map(|r| format!(" (Rwy {r})"))
+            .unwrap_or_default();
+        lines.push(Line::from(vec![
+            Span::styled(" DEP     ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{}: Sched {sched} · Est {rev}{rwy}{rwy_id}", snap.departure.display_code()),
+                Style::default().fg(TEXT),
+            ),
+        ]));
+    }
+
+    // Arrival breakdown
+    if let Some(sched) = &snap.arrival.scheduled_local {
+        let rev = snap.arrival.estimated_local.as_deref().unwrap_or(sched);
+        let pred = snap
+            .arrival
+            .predicted_local
+            .as_deref()
+            .map(|p| format!(" · ML Pred {p}"))
+            .unwrap_or_default();
+        lines.push(Line::from(vec![
+            Span::styled(" ARR     ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{}: Sched {sched} · Est {rev}{pred}", snap.arrival.display_code()),
+                Style::default().fg(TEXT),
+            ),
+        ]));
+    }
+
+    // Planned distance + block time
+    if let (Some(dep), Some(arr)) = (&snap.departure.airport, &snap.arrival.airport) {
+        let nm = haversine_nm(dep.lat, dep.lon, arr.lat, arr.lon);
+        let mi = nm * 1.15078;
+        let block_s = match (snap.departure.scheduled_utc, snap.arrival.scheduled_utc) {
+            (Some(d), Some(a)) if a > d => {
+                let m = (a - d).num_minutes();
+                format!(" · Block {}h {:02}m", m / 60, m % 60)
+            }
+            _ => String::new(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(" PLAN    ", Style::default().fg(MUTED)),
+            Span::styled(format!("{nm:.0} nm ({mi:.0} mi){block_s}"), Style::default().fg(SKY)),
+        ]));
+    }
+
+    // Live NOAA METAR weather for departure & arrival
+    if snap.departure_metar.is_some() || snap.arrival_metar.is_some() {
+        lines.push(Line::from(Span::styled(
+            " ── Live Airport Weather (NOAA METAR) ──",
+            Style::default().fg(MUTED),
+        )));
+        if let Some(m) = &snap.departure_metar {
+            lines.push(format_metar_line(&snap.departure.display_code(), m));
+        }
+        if let Some(m) = &snap.arrival_metar {
+            lines.push(format_metar_line(&snap.arrival.display_code(), m));
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Waiting for flight schedule or airborne ADS-B...",
+            Style::default().fg(MUTED),
+        )));
+    } else if snap.aircraft.registration.is_none() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  ℹ Tip: Press [/] & add Inbound # (e.g. WN457) to live-track your incoming plane",
+            Style::default().fg(AMBER),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn format_metar_line<'a>(code: &str, m: &AirportMetar) -> Line<'a> {
+    let cat = m.flight_category.as_deref().unwrap_or("—");
+    let cat_col = match cat {
+        "VFR" => EMERALD,
+        "MVFR" => SKY,
+        "IFR" => AMBER,
+        "LIFR" => CORAL,
+        _ => MUTED,
+    };
+    Line::from(vec![
+        Span::styled(format!(" {code:<4} "), Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {cat} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(cat_col)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {}", m.summary_line()), Style::default().fg(TEXT)),
+    ])
 }
 
 pub fn render_inbound_panel(frame: &mut Frame, area: Rect, snap: &FlightSnapshot) {

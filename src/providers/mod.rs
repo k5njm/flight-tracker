@@ -4,6 +4,7 @@ pub mod inflight;
 pub mod metadata;
 pub mod opensky;
 pub mod schedule;
+pub mod weather;
 
 use crate::airlines::parse_flight_query;
 use crate::airports::{self, haversine_nm};
@@ -19,6 +20,7 @@ use std::time::Duration;
 pub struct FlightAggregator {
     adsb: adsb::AdsbClient,
     faa: faa::FaaClient,
+    weather: weather::WeatherClient,
     opensky: opensky::OpenSkyClient,
     metadata: metadata::MetadataClient,
     schedule: schedule::ScheduleClient,
@@ -36,6 +38,7 @@ impl FlightAggregator {
         Self {
             adsb: adsb::AdsbClient::new(http.clone(), cfg),
             faa: faa::FaaClient::new(http.clone()),
+            weather: weather::WeatherClient::new(http.clone()),
             opensky: opensky::OpenSkyClient::new(
                 http.clone(),
                 cfg.opensky_client_id.clone(),
@@ -555,10 +558,34 @@ impl FlightAggregator {
                 }
             }
             if !faa_codes.is_empty() {
-                if let Some(alerts) = self.faa.alerts_for(&faa_codes).await {
+                let mut metar_icaos = Vec::new();
+                if let Some(ap) = &snap.departure.airport {
+                    if ap.icao.len() == 4 {
+                        metar_icaos.push(ap.icao.clone());
+                    }
+                }
+                if let Some(ap) = &snap.arrival.airport {
+                    if ap.icao.len() == 4 {
+                        metar_icaos.push(ap.icao.clone());
+                    }
+                }
+
+                let (faa_res, metars) =
+                    tokio::join!(self.faa.alerts_for(&faa_codes), self.weather.fetch_metars(&metar_icaos));
+
+                if let Some(alerts) = faa_res {
                     snap.faa_alerts = alerts;
                     snap.faa_checked = true;
                     snap.active_sources.push("FAA-NAS".to_string());
+                }
+                if !metars.is_empty() {
+                    if let Some(ap) = &snap.departure.airport {
+                        snap.departure_metar = metars.get(&ap.icao.to_ascii_uppercase()).cloned();
+                    }
+                    if let Some(ap) = &snap.arrival.airport {
+                        snap.arrival_metar = metars.get(&ap.icao.to_ascii_uppercase()).cloned();
+                    }
+                    snap.active_sources.push("METAR".to_string());
                 }
             }
         }

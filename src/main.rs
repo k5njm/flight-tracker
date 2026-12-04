@@ -236,6 +236,22 @@ fn print_once_summary(snap: &FlightSnapshot) {
             );
         }
     }
+    if let Some(m) = &snap.departure_metar {
+        println!(
+            "Weather {}: [{}] {}",
+            snap.departure.display_code(),
+            m.flight_category.as_deref().unwrap_or("—"),
+            m.summary_line()
+        );
+    }
+    if let Some(m) = &snap.arrival_metar {
+        println!(
+            "Weather {}: [{}] {}",
+            snap.arrival.display_code(),
+            m.flight_category.as_deref().unwrap_or("—"),
+            m.summary_line()
+        );
+    }
     println!("Source Status:");
     for st in &snap.source_statuses {
         println!("  - {:<26} {:?}: {}", st.kind.label(), st.health, st.detail);
@@ -260,21 +276,28 @@ async fn run_app(
     };
     let mut demo_tick: u64 = 0;
 
-    let initial_input = cli.flight.clone().or_else(|| {
-        if cli.reg.is_some() {
-            cli.reg.clone()
-        } else {
-            history.first().map(|h| h.query.clone())
-        }
-    });
-
-    let mut active_query: Option<FlightQuery> = initial_input.as_deref().map(|s| {
-        let mut q = airlines::parse_flight_query(s, initial_date, cli.reg.clone());
+    let mut active_query: Option<FlightQuery> = if let Some(ref flt) = cli.flight {
+        let mut q = airlines::parse_flight_query(flt, initial_date, cli.reg.clone());
         q.origin_override = cli.from.clone();
         q.destination_override = cli.to.clone();
         q.inbound_flight_override = cli.inbound.clone();
-        q
-    });
+        Some(q)
+    } else if let Some(ref reg) = cli.reg {
+        let mut q = airlines::parse_flight_query(reg, initial_date, Some(reg.clone()));
+        q.origin_override = cli.from.clone();
+        q.destination_override = cli.to.clone();
+        q.inbound_flight_override = cli.inbound.clone();
+        Some(q)
+    } else {
+        history.first().map(|h| {
+            let d = NaiveDate::parse_from_str(&h.date, "%Y-%m-%d").unwrap_or(initial_date);
+            let mut q = airlines::parse_flight_query(&h.query, d, h.registration.clone());
+            q.origin_override = h.origin.clone();
+            q.destination_override = h.destination.clone();
+            q.inbound_flight_override = h.inbound.clone();
+            q
+        })
+    };
 
     let mut snapshot = if let Some(scen) = demo_mode {
         build_demo_snapshot(scen, 0)

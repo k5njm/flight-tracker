@@ -683,7 +683,7 @@ async fn run_app(
                         }
 
                         ActiveModal::Sources => match key.code {
-                            KeyCode::Esc | KeyCode::Char('S') => {
+                            KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('S') => {
                                 modal = ActiveModal::None;
                                 if demo_mode.is_none() {
                                     if let Some(ref q) = active_query {
@@ -773,11 +773,11 @@ async fn run_app(
 
                         ActiveModal::None => match key.code {
                             KeyCode::Char('q') => break,
-                            KeyCode::Char('/') | KeyCode::Char('s') => {
+                            KeyCode::Char('/') => {
                                 modal = ActiveModal::Search;
                                 search_field = 0;
                             }
-                            KeyCode::Char('S') => {
+                            KeyCode::Char('s') | KeyCode::Char('S') => {
                                 modal = ActiveModal::Sources;
                                 if snapshot.source_statuses.is_empty() {
                                     is_loading = true;
